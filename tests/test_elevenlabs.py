@@ -108,8 +108,10 @@ async def test_no_reply_timeout_and_signed_outcome(setup, clock, store):
         assert (await pending).json()["status"] == "callback"
         assert store.questions_for_call("c1")[0]["status"] == "timeout"
         assert "saved for the callback" in reply.try_handle(svc, "yes", "sms", OWNER, "sms")
+        options = "6, 7, or 8 p.m. tonight, or 9 p.m. tomorrow"
         report = {"conversation_id": CONVERSATION, "outcome": "needs_followup",
-                  "summary": "7 p.m. or 8 p.m. available", "next_steps": "Call back"}
+                  "summary": "No reservation was made", "next_steps": "Call back",
+                  "available_options": options}
         assert (await client.post("/elevenlabs/report", json=report)).status_code == 403
         assert (await client.post("/elevenlabs/report", json=report, headers=AUTH)).is_success
         event = {"type": "post_call_transcription", "data": {
@@ -127,7 +129,11 @@ async def test_no_reply_timeout_and_signed_outcome(setup, clock, store):
         call = store.get_call("c1")
         assert call["state"] == states.COMPLETED
         assert call["duration_s"] == 41
-        assert call["result"]["summary"] == "7 p.m. or 8 p.m. available"
+        assert call["result"]["available_options"] == options
+        assert len(sms.sent) == 2
+        assert sms.sent[1]["to"] == OWNER
+        assert options in sms.sent[1]["body"]
+        assert any(e["kind"] == "sms_followup_accepted" for e in store.events("c1"))
 
 
 def test_dial_is_explicit_and_uses_the_hosted_agent(monkeypatch):

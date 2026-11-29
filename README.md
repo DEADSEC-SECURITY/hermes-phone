@@ -66,7 +66,7 @@ Text version: you ask, the agent prepares a card, you approve, the bridge dials 
 
 **Web phone.** No telephony account at all. The agent "rings" by posting a link in your chat; you open it, tap **Answer**, allow the mic, and play the callee. The full pipeline is the same (approval, disclosure, allowlist, quiet hours, mid-call questions, transcript). Use headphones; the link works once; an unanswered link ends as `no_answer` with no redial.
 
-**ElevenLabs.** Set `HERMES_PHONE_MODE=elevenlabs` to use a hosted ElevenLabs agent on a Twilio number. Hermes still owns the brief, dial approval, owner SMS, and result. A proposed change goes to the owner by SMS with 30 seconds to answer. If time runs out, the agent gathers alternatives and ends the call for follow-up. See [ElevenLabs setup](docs/ELEVENLABS.md).
+**ElevenLabs.** Set `HERMES_PHONE_MODE=elevenlabs` to use a hosted ElevenLabs agent on a Twilio number. Hermes still owns the brief, dial approval, owner SMS, and result. A proposed change goes to the owner by SMS with 30 seconds to answer. If time runs out, the agent gathers alternatives and ends the call. Hermes texts the available options to the owner. See [ElevenLabs setup](docs/ELEVENLABS.md).
 
 Set `HERMES_PHONE_MODE` to select a provider explicitly. Automatic selection uses Twilio when fully configured and web phone when only the OpenAI and public URL settings are present.
 

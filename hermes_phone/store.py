@@ -532,6 +532,15 @@ class Store:
     def events(self, call_id: str) -> list[dict]:
         return self._all("SELECT * FROM events WHERE call_id=? ORDER BY id", (call_id,))
 
+    def claim_sms_followup(self, call_id: str) -> bool:
+        cursor = self._exec(
+            "INSERT INTO events(call_id,ts,kind,data_json) "
+            "SELECT ?,?,'sms_followup_claimed','{}' WHERE NOT EXISTS ("
+            "SELECT 1 FROM events WHERE call_id=? AND kind='sms_followup_claimed')",
+            (call_id, self.clock(), call_id),
+        )
+        return cursor.rowcount == 1
+
     def add_transcript_line(self, call_id: str, role: str, text: str) -> None:
         self._exec("INSERT INTO transcripts(call_id,ts,role,text) VALUES(?,?,?,?)",
                    (call_id, self.clock(), role, text))

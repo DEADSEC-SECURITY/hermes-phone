@@ -158,6 +158,37 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
     token = env.get("ELEVENLABS_TOOL_TOKEN", "")
     webhook_secret = env.get("ELEVENLABS_POST_CALL_SECRET", "")
 
+    async def send_sms(body: str) -> None:
+        await asyncio.wait_for(asyncio.to_thread(
+            get_client().messages.create,
+            to=env["HERMES_PHONE_SMS_OWNER_NUMBER"],
+            from_=settings.twilio_from_number, body=body,
+        ), timeout=5)
+
+    async def send_followup(call_id: str) -> None:
+        call = store.get_call(call_id)
+        if not call or call["state"] != states.COMPLETED or call["outcome"] != "needs_followup":
+            return
+        questions = store.questions_for_call(call_id)
+        if not any(q["status"] in {"timeout", "late"} for q in questions):
+            return
+        result = call["result"] or {}
+        options = result.get("available_options")
+        detail = (f"Options offered: {options}" if options else result.get("summary"))
+        message = "\n".join([
+            "Hermes: Follow-up needed for " + results.scrub(call["callee_name"], call, limit=100),
+            detail or "Check Hermes for the call result.",
+        ])
+        if not store.claim_sms_followup(call_id):
+            return
+        try:
+            await send_sms(message)
+        except Exception:  # noqa: BLE001 - Twilio errors may contain user data
+            # A missing response may mean Twilio accepted the text. Avoid sending it twice.
+            log.warning("Follow-up SMS delivery unknown for call %s", call_id)
+        else:
+            store.add_event(call_id, "sms_followup_accepted", {})
+
     @app.get("/elevenlabs/health")
     async def health() -> dict:
         if settings.missing_env():
@@ -192,11 +223,7 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
                    f"Reply YES or NO within 30 seconds. If several are pending: PHONE {qid} YES.")
         store.mark_card_posted(qid, offer)
         try:
-            await asyncio.wait_for(asyncio.to_thread(
-                get_client().messages.create,
-                to=env["HERMES_PHONE_SMS_OWNER_NUMBER"],
-                from_=settings.twilio_from_number, body=message,
-            ), timeout=5)
+            await send_sms(message)
         except Exception:  # noqa: BLE001 - Twilio errors may contain user data
             log.warning("Approval SMS failed for call %s", call_id)
             store.resolve_question(qid, "timeout")
@@ -217,8 +244,9 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
         if not isinstance(outcome, str) or outcome not in OUTCOMES:
             raise HTTPException(422, "Unknown outcome")
         result = {"outcome": outcome}
-        for name in ("summary", "next_steps", "confirmation_number"):
-            value = results.scrub(_text(data.get(name), 800), call, limit=800)
+        for name, limit in (("summary", 800), ("next_steps", 800),
+                            ("confirmation_number", 100), ("available_options", 400)):
+            value = results.scrub(_text(data.get(name), limit), call, limit=limit)
             if value:
                 result[name] = value
         stored = store.set_result_once(call["id"], result, outcome)
@@ -243,4 +271,6 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
         if not call:
             raise HTTPException(503, "Call not registered")
         _callback_state(store, call, event_type, data, settings.store_transcripts)
+        if event_type == "post_call_transcription":
+            await send_followup(call["id"])
         return {"ok": True}

@@ -33,7 +33,8 @@ configured owner's SMS channel, including when the call originated in
 another chat. Reply `YES` or `NO` when only one offer matches. Reply
 `PHONE <offer ID> YES` or `PHONE <offer ID> NO` when several match. Replies
 that arrive after the deadline are reserved for follow-up and do not reach
-the live call. A follow-up dial requires a fresh call approval.
+the live call. After a timed-out call ends, Hermes sends a second SMS with
+the available options. A follow-up dial requires a fresh call approval.
 
 ## Hosted agent settings
 
@@ -61,7 +62,7 @@ the live call. A follow-up dial requires a fresh call approval.
 | Server tool | POST path | Model-provided fields |
 |---|---|---|
 | `ask_owner` | `/elevenlabs/ask-owner` | Required strings `question` and `offer` |
-| `report_call` | `/elevenlabs/report` | Required string `outcome` and optional strings `summary`, `confirmation_number`, and `next_steps` |
+| `report_call` | `/elevenlabs/report` | Required string `outcome` and optional strings `summary`, `confirmation_number`, `next_steps`, and `available_options` |
 
 In the prompt, give the hosted agent these instructions.
 
@@ -73,6 +74,8 @@ In the prompt, give the hosted agent these instructions.
   other party. On `declined`, decline the proposed change. On `callback`,
   `busy`, or a tool error, get alternatives, say you will call back, report
   `needs_followup`, say one goodbye, and call `end_call`. On `ended`, stop.
+  In `available_options`, record each option with its stated date, time, and
+  AM/PM. Check any unclear time with the other party before reporting it.
 - When the goal is reached, or the other party closes the conversation,
   report `success`, `partial`, `failed`, or `needs_followup` as applicable.
   Report success only after the other party actually confirms it. Say one
