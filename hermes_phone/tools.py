@@ -260,7 +260,8 @@ def phone_prepare(args: Any, **kwargs: Any) -> str:
         return _error("phone_prepare failed internally.")
 
 
-def _phone_prepare(args: Any, kwargs: Mapping[str, Any], retry_of: str = "") -> str:
+def _phone_prepare(args: Any, kwargs: Mapping[str, Any], retry_of: str = "",
+                   *, show_card: bool = True) -> str:
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     svc = get_service()
@@ -316,7 +317,7 @@ def _phone_prepare(args: Any, kwargs: Mapping[str, Any], retry_of: str = "") -> 
     call_id = "c" + uuid.uuid4().hex[:8]
     stored = dict(brief, facts_raw=facts, sensitive_requested=requested)
     store = svc.store
-    previous = store.awaiting_for_session(_session_id(kwargs))
+    previous = store.awaiting_for_session(_session_id(kwargs)) if show_card else []
     if not store.create_call(call_id, state=states.DRAFT, callee_name=callee, number=e164,
                              number_source=source, goal=goal, brief=stored,
                              session_id=_session_id(kwargs), retry_of=retry_of):
@@ -331,6 +332,8 @@ def _phone_prepare(args: Any, kwargs: Mapping[str, Any], retry_of: str = "") -> 
         except Exception:  # noqa: BLE001 - a racing approval/expiry wins; nothing to replace
             pass
     states.transition(store, call_id, states.AWAITING_APPROVAL)
+    if not show_card:
+        return _json(call_id=call_id, state=states.AWAITING_APPROVAL)
 
     card = briefmod.format_card(brief, call_id)
     posted = False
@@ -358,10 +361,11 @@ def _phone_prepare(args: Any, kwargs: Mapping[str, Any], retry_of: str = "") -> 
     )
 
 
-def _phone_prepare_safe(args: Any, kwargs: Mapping[str, Any], retry_of: str = "") -> str:
-    """``phone_prepare`` for internal callers (``/phone retry``): same checks, links the retry."""
+def _phone_prepare_safe(args: Any, kwargs: Mapping[str, Any], retry_of: str = "",
+                        *, show_card: bool = True) -> str:
+    """Prepare a retry using the usual checks, with an optional approval card."""
     try:
-        return _phone_prepare(args, kwargs, retry_of)
+        return _phone_prepare(args, kwargs, retry_of, show_card=show_card)
     except ValueError as exc:
         return _error(str(exc))
     except Exception:  # noqa: BLE001

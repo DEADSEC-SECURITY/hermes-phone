@@ -11,7 +11,7 @@ import httpx
 import pytest
 from conftest import TEST_NUMBER
 
-from hermes_phone import hooks, mode, reply, states, tools
+from hermes_phone import hooks, mode, relay, reply, states, tools
 from hermes_phone.bridge.app import create_app
 from hermes_phone.bridge.settings import BridgeSettings
 from hermes_phone.elevenlabs import ElevenLabsDialer
@@ -134,6 +134,7 @@ async def test_no_reply_timeout_and_signed_outcome(setup, clock, store):
         assert len(sms.sent) == 2
         assert sms.sent[1]["to"] == OWNER
         assert options in sms.sent[1]["body"]
+        assert "Hermes will call back" in sms.sent[1]["body"]
         assert any(e["kind"] == "sms_followup_accepted" for e in store.events("c1"))
 
 
@@ -176,42 +177,92 @@ def recorded_recap(store, call_id):
     store.add_event(call_id, "sms_followup_accepted", {})
 
 
-def test_owner_sms_choice_acknowledges_and_prepares_callback(monkeypatch, store, ctx):
+@pytest.mark.parametrize(("message", "choice"), [
+    ("yeah, 8 p.m. is fine", "8 p.m."),
+    ("6 pm is fine. Can you let them know?", "6 pm"),
+])
+def test_owner_sms_choice_approves_one_callback(monkeypatch, store, ctx, message, choice):
     recorded_recap(store, RECAP_CALL)
     dialer = tools.NullDialer()
     service = tools.PhoneService(store=store, ctx=ctx, dialer=dialer, environ=ENV)
     monkeypatch.setattr(tools, "_service", service)
-    message = "6 pm is fine. Can you let them know?"
+    monkeypatch.setattr(relay, "start_watcher", lambda *_: None)
     identifiers = {"session_id": "sms-session", "platform": "sms"}
     assert hooks.pre_llm_call(user_message=message, sender_id="+14155550199",
                               **identifiers) is None
+    assert not reply.try_handle(service, "Would 8 p.m. work?", "sms-session", OWNER, "sms")
+    assert not dialer.calls
     response = hooks.pre_llm_call(user_message=message, sender_id=OWNER, **identifiers)
     assert response["action"] == "block"
     retry_ids = store.retries_of(RECAP_CALL)
     assert len(retry_ids) == 1
     new = store.get_call(retry_ids[0]["id"])
-    assert response["message"] == f"Got 6 pm. Callback {new['id']} is ready. Reply CALL to approve."
-    assert new["state"] == states.AWAITING_APPROVAL
+    assert response["message"].startswith(f"Got {choice.rstrip('.')}. Approved. Dialing")
+    assert new["state"] == states.DIALING
     assert new["number"] == TEST_NUMBER
     assert new["session_id"] == "sms-session"
-    assert "go ahead with 6 pm" in new["goal"]
-    assert new["brief"]["facts_raw"]["Selected option"] == "6 pm"
+    assert f"go ahead with {choice.rstrip('.')}" in new["goal"]
+    assert new["brief"]["facts_raw"]["Selected option"] == choice
     assert "9 p.m. tomorrow" in new["brief"]["facts_raw"]["Previously offered options"]
-    assert not dialer.calls
-    assert reply.try_handle(service, message, "sms-session", OWNER, "sms").startswith(
-        "Callback for 6 pm is ready"
-    )
+    approval = store.get_approval(new["id"])
+    assert approval["user_id"] == OWNER and approval["used_at"] is not None
+    assert not ctx.messages
+    assert "already dialing" in reply.try_handle(service, message, "sms-session", OWNER, "sms")
     assert store.retries_of(RECAP_CALL) == retry_ids
+    assert len(dialer.calls) == 1
+    assert dialer.calls[0]["number"] == TEST_NUMBER
+
+
+def test_sms_callback_respects_dial_gap_and_can_retry_same_approval(monkeypatch, store, clock, ctx):
+    recorded_recap(store, RECAP_CALL)
+    store.update_call(RECAP_CALL, dialed_at=clock())
+    dialer = tools.NullDialer()
+    service = tools.PhoneService(store=store, ctx=ctx, dialer=dialer, environ=ENV)
+    monkeypatch.setattr(tools, "_service", service)
+    monkeypatch.setattr(relay, "start_watcher", lambda *_: None)
+    assert "Called this number moments ago" in reply.try_handle(
+        service, "8 p.m. is fine", "sms", OWNER, "sms",
+    )
+    retry_id = store.retries_of(RECAP_CALL)[0]["id"]
+    assert store.get_approval(retry_id)["used_at"] is None
+    assert not dialer.calls
+    clock.advance(60)
+    assert "Dialing" in reply.try_handle(service, "8 p.m. is fine", "sms", OWNER, "sms")
+    assert len(dialer.calls) == 1
+    assert dialer.calls[0]["call_id"] == retry_id
+
+
+def test_duplicate_sms_during_dial_start_does_not_interrupt_callback(monkeypatch, store, ctx):
+    recorded_recap(store, RECAP_CALL)
+    dialer = tools.NullDialer()
+    service = tools.PhoneService(store=store, ctx=ctx, dialer=dialer, environ=ENV)
+    monkeypatch.setattr(tools, "_service", service)
+    monkeypatch.setattr(relay, "start_watcher", lambda *_: None)
+    consume = store.consume_approval
+    selection = (service, "yeah, 8 p.m. is fine", "sms", OWNER, "sms")
+
+    def consume_then_receive_duplicate(call_id):
+        assert consume(call_id)
+        assert "already used" in reply.try_handle(*selection)
+        return True
+
+    monkeypatch.setattr(store, "consume_approval", consume_then_receive_duplicate)
+    assert "Dialing" in reply.try_handle(*selection)
+    assert len(dialer.calls) == 1
 
 
 def test_sms_owner_can_disambiguate_recaps_by_call_id(monkeypatch, store, ctx):
     other = "c1234abcd"
     for call_id in (RECAP_CALL, other):
         recorded_recap(store, call_id)
-    service = tools.PhoneService(store=store, ctx=ctx, environ=ENV)
+    dialer = tools.NullDialer()
+    service = tools.PhoneService(store=store, ctx=ctx, dialer=dialer, environ=ENV)
     monkeypatch.setattr(tools, "_service", service)
+    monkeypatch.setattr(relay, "start_watcher", lambda *_: None)
     assert reply.try_handle(service, "6 pm", "sms", OWNER, "sms").startswith("Which follow-up?")
+    assert not dialer.calls
     assert reply.try_handle(service, f"CALLBACK {other} 9 p.m. tomorrow", "sms",
                             OWNER, "sms").startswith("Got 9 p.m. tomorrow.")
     assert not store.retries_of(RECAP_CALL)
     assert len(store.retries_of(other)) == 1
+    assert len(dialer.calls) == 1

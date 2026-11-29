@@ -1,7 +1,7 @@
 """The ``/phone`` slash command. Handler signature is ``fn(raw_args, **kwargs)``; it never raises.
 
-Only a human can type a slash command, so ``/phone approve`` is the one place an approval is
-recorded. The approval is bound to the exact call id, the approving user/session and a timestamp.
+Approval comes from a human command or reply and is bound to the exact call id, the approving
+user/session and a timestamp.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ USAGE = ("Usage: /phone approve <id> [confirm] | cancel <id> | consent <id> <fie
          "status [id] | transcript <id> | log [n] | retry <id> | answer <qid> [text|decline] | "
          "hangup [id] | check")
 CHOICES = ["Call", "Edit", "Cancel"]
+APPROVED_ACK = "\U0001F44D"
 
 
 def phone_command(raw_args: str = "", **kwargs: Any) -> str:
@@ -98,7 +99,7 @@ def recheck_dialable(call: dict) -> str:
     return ""
 
 
-def approve_by_reply(call_id: str, kwargs: dict) -> str:
+def approve_by_reply(call_id: str, kwargs: dict, *, ack: str = APPROVED_ACK) -> str:
     """Approve and dial the one card waiting in this chat, from the user's plain reply.
 
     Same checks as ``/phone approve <id> confirm``; only the hook calls it, and only with text
@@ -111,7 +112,7 @@ def approve_by_reply(call_id: str, kwargs: dict) -> str:
     if refused:
         return refused
     record_user_approval(call_id, kwargs)
-    return _dial_now(call_id, call, kwargs, ack=APPROVED_ACK)
+    return _dial_now(call_id, call, kwargs, ack=ack)
 
 
 def cancel_by_reply(call_id: str) -> str:
@@ -127,7 +128,6 @@ def record_user_approval(call_id: str, kwargs: dict) -> None:
                       user_id=user, session_id=session)
 
 
-APPROVED_ACK = "\U0001F44D"
 STATUS_WAIT_S = 3.0
 
 
@@ -280,11 +280,14 @@ def _cmd_retry(rest: list[str], kwargs: dict) -> str:
     return _prepare_retry(rest[0], kwargs)
 
 
-def prepare_sms_callback(call_id: str, choice: str, kwargs: dict) -> str:
-    """Prepare an explicitly selected follow-up to the original party."""
+def call_sms_callback(call_id: str, choice: str, kwargs: dict) -> str:
+    """Treat the owner's selection as approval for one callback to the original party."""
     if consent.text_fields(choice, set()):
         return "Choose an option without including sensitive information."
-    return _prepare_retry(call_id, kwargs, choice=choice)
+    try:
+        return _prepare_retry(call_id, kwargs, choice=choice)
+    except states.IllegalTransition:
+        return "The callback state changed. Check its status before trying again."
 
 
 def _prepare_retry(call_id: str, kwargs: dict, *, choice: str = "") -> str:
@@ -305,13 +308,11 @@ def _prepare_retry(call_id: str, kwargs: dict, *, choice: str = "") -> str:
     done = store.retries_of(old["id"])
     if done:
         if choice:
-            existing = states.expire_if_stale(store, done[0]["id"])
-            if existing and existing["state"] == states.AWAITING_APPROVAL:
+            existing = store.get_call(done[0]["id"])
+            if existing and existing["session_id"] == kwargs.get("session_id"):
                 selected = existing["brief"].get("facts_raw", {}).get("Selected option", "")
-                if selected == choice and existing["session_id"] == kwargs.get("session_id"):
-                    return f"Callback for {choice} is ready. Reply CALL to approve."
-                return (f"Callback {existing['id']} is already awaiting approval. "
-                        "Cancel it and request a new brief to change the choice.")
+                if selected == choice:
+                    return _dial_sms_choice(existing, choice, kwargs)
         return f"Call {old['id']} was already retried as {done[0]['id']}. One retry per brief."
     brief = old["brief"]
     facts = dict(brief.get("facts_raw") or {})
@@ -340,16 +341,29 @@ def _prepare_retry(call_id: str, kwargs: dict, *, choice: str = "") -> str:
             "record": bool(lim.get("recording")),
             "leave_voicemail": bool(lim.get("voicemail_message")),
             "override_quiet_hours": bool(brief.get("quiet_hours_override"))}
-    data = json.loads(tools._phone_prepare_safe(args, kwargs, retry_of=old["id"]))
+    data = json.loads(tools._phone_prepare_safe(
+        args, kwargs, retry_of=old["id"], show_card=not choice,
+    ))
     if "error" in data:
         return f"Could not prepare the retry: {data['error']}"
     new = data["call_id"]
     if choice:
-        head = f"Got {choice}. Callback {new} is ready. Reply CALL to approve."
-        return head if data.get("card_posted") else head + "\n" + data["card"]
+        return _dial_sms_choice(store.get_call(new), choice, kwargs)
     head = (f"Retry prepared as {new} (new approval needed, nothing is dialed yet). "
             f"Approve with /phone approve {new}.")
     return head if data.get("card_posted") else head + "\n" + data["card"]
+
+
+def _dial_sms_choice(call: dict, choice: str, kwargs: dict) -> str:
+    call_id = call["id"]
+    if call["state"] == states.AWAITING_APPROVAL:
+        result = approve_by_reply(call_id, kwargs, ack="Calling back now.")
+    elif call["state"] == states.APPROVED:
+        # A prior reply may have approved this callback while a dial limit was in effect.
+        result = _dial_now(call_id, call, kwargs, ack="Calling back now.")
+    else:
+        return f"Callback {call_id} for {choice.rstrip('.!?')} is already {call['state']}."
+    return f"Got {choice.rstrip('.!?')}. {result}"
 
 
 def _cmd_answer(rest: list[str], kwargs: dict) -> str:

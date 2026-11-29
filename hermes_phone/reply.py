@@ -52,6 +52,7 @@ SMS_YES = YES_WORDS | {"yes please", "that's fine", "that works", "that's okay"}
 SMS_QUESTION_WINDOW = 24 * 60 * 60
 _CALLBACK_REPLY = re.compile(r"callback\s+(c[0-9a-f]{8})\s+(\w.*)", re.IGNORECASE)
 _TIME_REPLY = re.compile(
+    r"(?:(?:yeah|yes|yep|okay|ok|sure)\s*,?\s+)?"
     r"(?P<choice>(?:(?:today|tonight|tomorrow)\s+(?:at\s+)?)?"
     r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*[ap]\.?m\.?"
     r"(?:\s+(?:today|tonight|tomorrow))?)"
@@ -81,7 +82,7 @@ def _sms_answer(svc: Any, text: str, sender: str, session_id: str) -> str | None
             return "Which follow-up? Reply CALLBACK <call ID> <choice> using the ID in the recap."
         if followups:
             choice = explicit[2].strip() if explicit else time_reply["choice"]
-            return commands.prepare_sms_callback(followups[0]["id"], choice, {
+            return commands.call_sms_callback(followups[0]["id"], choice, {
                 "session_id": session_id, "user_id": sender, "platform": "sms",
             })
         if explicit:
