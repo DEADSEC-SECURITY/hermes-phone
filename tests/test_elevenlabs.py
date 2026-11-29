@@ -11,12 +11,13 @@ import httpx
 import pytest
 from conftest import TEST_NUMBER
 
-from hermes_phone import mode, reply, states, tools
+from hermes_phone import hooks, mode, reply, states, tools
 from hermes_phone.bridge.app import create_app
 from hermes_phone.bridge.settings import BridgeSettings
 from hermes_phone.elevenlabs import ElevenLabsDialer
 
 CONVERSATION = "conv_" + "7" * 24
+RECAP_CALL = "c001abcde"
 SID = "CA" + "1" * 32
 OWNER = "+14155550122"
 AUTH = {"Authorization": "Bearer test-tool"}
@@ -159,3 +160,58 @@ def test_dial_is_explicit_and_uses_the_hosted_agent(monkeypatch):
         "hermes_goal"] == "a table for two"
     assert delivered[0]["conversation_initiation_client_data"]["conversation_config_override"][
         "conversation"]["max_duration_seconds"] == 120
+
+
+def recorded_recap(store, call_id):
+    original = "Could I book a table for two at 9 p.m.?"
+    store.create_call(
+        call_id, state=states.COMPLETED, callee_name="Test Restaurant", number=TEST_NUMBER,
+        number_source="owner", goal=original, brief={"goal": original},
+        session_id="dashboard",
+    )
+    store.set_result_once(call_id, {
+        "outcome": "needs_followup",
+        "available_options": "6, 7, or 8 p.m. tonight, or 9 p.m. tomorrow",
+    }, "needs_followup")
+    store.add_event(call_id, "sms_followup_accepted", {})
+
+
+def test_owner_sms_choice_acknowledges_and_prepares_callback(monkeypatch, store, ctx):
+    recorded_recap(store, RECAP_CALL)
+    dialer = tools.NullDialer()
+    service = tools.PhoneService(store=store, ctx=ctx, dialer=dialer, environ=ENV)
+    monkeypatch.setattr(tools, "_service", service)
+    message = "6 pm is fine. Can you let them know?"
+    identifiers = {"session_id": "sms-session", "platform": "sms"}
+    assert hooks.pre_llm_call(user_message=message, sender_id="+14155550199",
+                              **identifiers) is None
+    response = hooks.pre_llm_call(user_message=message, sender_id=OWNER, **identifiers)
+    assert response["action"] == "block"
+    retry_ids = store.retries_of(RECAP_CALL)
+    assert len(retry_ids) == 1
+    new = store.get_call(retry_ids[0]["id"])
+    assert response["message"] == f"Got 6 pm. Callback {new['id']} is ready. Reply CALL to approve."
+    assert new["state"] == states.AWAITING_APPROVAL
+    assert new["number"] == TEST_NUMBER
+    assert new["session_id"] == "sms-session"
+    assert "go ahead with 6 pm" in new["goal"]
+    assert new["brief"]["facts_raw"]["Selected option"] == "6 pm"
+    assert "9 p.m. tomorrow" in new["brief"]["facts_raw"]["Previously offered options"]
+    assert not dialer.calls
+    assert reply.try_handle(service, message, "sms-session", OWNER, "sms").startswith(
+        "Callback for 6 pm is ready"
+    )
+    assert store.retries_of(RECAP_CALL) == retry_ids
+
+
+def test_sms_owner_can_disambiguate_recaps_by_call_id(monkeypatch, store, ctx):
+    other = "c1234abcd"
+    for call_id in (RECAP_CALL, other):
+        recorded_recap(store, call_id)
+    service = tools.PhoneService(store=store, ctx=ctx, environ=ENV)
+    monkeypatch.setattr(tools, "_service", service)
+    assert reply.try_handle(service, "6 pm", "sms", OWNER, "sms").startswith("Which follow-up?")
+    assert reply.try_handle(service, f"CALLBACK {other} 9 p.m. tomorrow", "sms",
+                            OWNER, "sms").startswith("Got 9 p.m. tomorrow.")
+    assert not store.retries_of(RECAP_CALL)
+    assert len(store.retries_of(other)) == 1

@@ -237,16 +237,17 @@ class Store:
     # -- calls ----------------------------------------------------------
     def create_call(self, call_id: str, *, state: str, callee_name: str, number: str,
                     number_source: str, goal: str, brief: dict, user_id: str = "",
-                    session_id: str = "", retry_of: str = "") -> None:
+                    session_id: str = "", retry_of: str = "") -> bool:
         now = self.clock()
-        self._exec(
+        return self._exec(
             "INSERT INTO calls(id,state,callee_name,number,number_source,goal,brief_json,"
             "user_id,session_id,created_at,updated_at,retry_of,origin_session_id) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? "
+            "WHERE ? IS NULL OR NOT EXISTS (SELECT 1 FROM calls WHERE retry_of=?)",
             (call_id, state, callee_name, number, number_source, goal,
              json.dumps(brief), user_id, session_id, now, now, retry_of or None,
-             session_id or None),
-        )
+             session_id or None, retry_of or None, retry_of),
+        ).rowcount == 1
 
     def get_call(self, call_id: str) -> dict | None:
         row = self._one("SELECT * FROM calls WHERE id=?", (call_id,))
@@ -456,6 +457,14 @@ class Store:
             "AND q.deadline_at IS NOT NULL AND q.card_posted=1 "
             "AND ((q.status='open' AND c.state='on_hold_for_user') "
             "OR (q.status='timeout' AND q.deadline_at>=?)) ORDER BY q.created_at",
+            (since,),
+        )
+
+    def recent_sms_followups(self, since: float) -> list[dict]:
+        return self._all(
+            "SELECT c.id FROM calls c WHERE c.state='completed' AND c.outcome='needs_followup' "
+            "AND EXISTS (SELECT 1 FROM events e WHERE e.call_id=c.id "
+            "AND e.kind='sms_followup_accepted' AND e.ts>=?) ORDER BY c.ended_at DESC",
             (since,),
         )
 

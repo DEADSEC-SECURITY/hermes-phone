@@ -37,7 +37,7 @@ def try_handle(svc: Any, message: Any, session_id: str, sender: str = "",
     if mode.resolve(svc.environ).name == mode.ELEVENLABS and platform.lower() in (
         "sms", "platform.sms"
     ):
-        response = _sms_answer(svc, text, sender)
+        response = _sms_answer(svc, text, sender, session_id)
         if response is not None:
             return response
     store = svc.store
@@ -50,17 +50,45 @@ def try_handle(svc: Any, message: Any, session_id: str, sender: str = "",
 
 SMS_YES = YES_WORDS | {"yes please", "that's fine", "that works", "that's okay"}
 SMS_QUESTION_WINDOW = 24 * 60 * 60
+_CALLBACK_REPLY = re.compile(r"callback\s+(c[0-9a-f]{8})\s+(\w.*)", re.IGNORECASE)
+_TIME_REPLY = re.compile(
+    r"(?P<choice>(?:(?:today|tonight|tomorrow)\s+(?:at\s+)?)?"
+    r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*[ap]\.?m\.?"
+    r"(?:\s+(?:today|tonight|tomorrow))?)"
+    r"(?:\s+(?:is fine|is good|works(?: for me)?|please))?[.!]?"
+    r"(?:\s+can you let them know\??)?",
+    re.IGNORECASE,
+)
 
 
-def _sms_answer(svc: Any, text: str, sender: str) -> str | None:
+def _sms_answer(svc: Any, text: str, sender: str, session_id: str) -> str | None:
     owner = svc.environ.get("HERMES_PHONE_SMS_OWNER_NUMBER")
     if not owner or sender != owner:
         return None
     match = re.fullmatch(r"(?i)phone\s+(q[0-9a-f]{10})\s+(.+)", text)
     word = normalize(match[2] if match else text)
+    explicit = _CALLBACK_REPLY.fullmatch(text)
+    time_reply = _TIME_REPLY.fullmatch(text)
+    if not (match or explicit or time_reply or word in SMS_YES or word in DECLINE_WORDS):
+        return None
+    now = svc.store.clock()
+    questions = svc.store.recent_sms_questions(now - SMS_QUESTION_WINDOW)
+    if explicit or (time_reply and not any(q["status"] == "open" for q in questions)):
+        followups = svc.store.recent_sms_followups(now - SMS_QUESTION_WINDOW)
+        if explicit:
+            followups = [f for f in followups if f["id"] == explicit[1].lower()]
+        if len(followups) > 1:
+            return "Which follow-up? Reply CALLBACK <call ID> <choice> using the ID in the recap."
+        if followups:
+            choice = explicit[2].strip() if explicit else time_reply["choice"]
+            return commands.prepare_sms_callback(followups[0]["id"], choice, {
+                "session_id": session_id, "user_id": sender, "platform": "sms",
+            })
+        if explicit:
+            return "I couldn't find a recent SMS recap for that call."
     if not match and word not in SMS_YES and word not in DECLINE_WORDS:
         return None
-    qs = svc.store.recent_sms_questions(svc.store.clock() - SMS_QUESTION_WINDOW)
+    qs = questions
     if match:
         qs = [q for q in qs if q["id"] == match[1].lower()]
         if not qs:

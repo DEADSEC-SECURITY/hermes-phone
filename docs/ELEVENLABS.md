@@ -34,7 +34,11 @@ another chat. Reply `YES` or `NO` when only one offer matches. Reply
 `PHONE <offer ID> YES` or `PHONE <offer ID> NO` when several match. Replies
 that arrive after the deadline are reserved for follow-up and do not reach
 the live call. After a timed-out call ends, Hermes sends a second SMS with
-the available options. A follow-up dial requires a fresh call approval.
+the available options. Reply with a time such as `6 pm is fine` to prepare
+a callback when there is one recent recap. To select a recap or choose
+a different kind of option, reply `CALLBACK <call ID> <option>`.
+Hermes acknowledges the choice in SMS and asks you to reply `CALL`
+to approve the new call.
 
 ## Hosted agent settings
 

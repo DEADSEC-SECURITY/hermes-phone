@@ -178,6 +178,7 @@ def register(app: FastAPI, *, settings: BridgeSettings, store: Store,
         message = "\n".join([
             "Hermes: Follow-up needed for " + results.scrub(call["callee_name"], call, limit=100),
             detail or "Check Hermes for the call result.",
+            f"Reply with a time, or CALLBACK {call_id} <option>, to prepare a callback.",
         ])
         if not store.claim_sms_followup(call_id):
             return

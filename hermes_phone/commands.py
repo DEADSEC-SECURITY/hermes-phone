@@ -277,11 +277,22 @@ def _cmd_retry(rest: list[str], kwargs: dict) -> str:
     """New call from the same brief. Never dials: the user must approve the new card."""
     if not rest:
         return "Usage: /phone retry <id>"
+    return _prepare_retry(rest[0], kwargs)
+
+
+def prepare_sms_callback(call_id: str, choice: str, kwargs: dict) -> str:
+    """Prepare an explicitly selected follow-up to the original party."""
+    if consent.text_fields(choice, set()):
+        return "Choose an option without including sensitive information."
+    return _prepare_retry(call_id, kwargs, choice=choice)
+
+
+def _prepare_retry(call_id: str, kwargs: dict, *, choice: str = "") -> str:
     svc = tools.get_service()
     store = svc.store
-    old = store.get_call(rest[0])
+    old = store.get_call(call_id)
     if old is None:
-        return f"Unknown call id {rest[0]}."
+        return f"Unknown call id {call_id}."
     if old["state"] not in states.TERMINAL:
         return f"Call {old['id']} is {old['state']}; only a finished call can be retried."
     outcome = results.effective_outcome(old)
@@ -293,6 +304,14 @@ def _cmd_retry(rest: list[str], kwargs: dict) -> str:
                 "brief; ask me to prepare a new call if you still need this.")
     done = store.retries_of(old["id"])
     if done:
+        if choice:
+            existing = states.expire_if_stale(store, done[0]["id"])
+            if existing and existing["state"] == states.AWAITING_APPROVAL:
+                selected = existing["brief"].get("facts_raw", {}).get("Selected option", "")
+                if selected == choice and existing["session_id"] == kwargs.get("session_id"):
+                    return f"Callback for {choice} is ready. Reply CALL to approve."
+                return (f"Callback {existing['id']} is already awaiting approval. "
+                        "Cancel it and request a new brief to change the choice.")
         return f"Call {old['id']} was already retried as {done[0]['id']}. One retry per brief."
     brief = old["brief"]
     facts = dict(brief.get("facts_raw") or {})
@@ -304,9 +323,18 @@ def _cmd_retry(rest: list[str], kwargs: dict) -> str:
         if field and field not in requested:
             requested.append(field)  # shown on the new card as needing consent
         facts.setdefault(key, value)
+    goal = old["goal"]
+    if choice:
+        facts["Previous request"] = brief.get("goal") or old["goal"]
+        facts["Selected option"] = choice
+        options = (old.get("result") or {}).get("available_options")
+        if options:
+            facts["Previously offered options"] = options
+        goal = ("I'm following up on our earlier call. "
+                f"Could we go ahead with {choice.rstrip('.!?')} if it's still available?")
     lim = brief.get("limits", {})
     args = {"callee_name": old["callee_name"], "number": old["number"],
-            "number_source": old.get("number_source") or "", "goal": old["goal"],
+            "number_source": old.get("number_source") or "", "goal": goal,
             "facts_to_share": facts, "sensitive_fields": requested,
             "language": brief.get("language", "en"), "max_duration_s": lim.get("max_duration_s"),
             "record": bool(lim.get("recording")),
@@ -316,6 +344,9 @@ def _cmd_retry(rest: list[str], kwargs: dict) -> str:
     if "error" in data:
         return f"Could not prepare the retry: {data['error']}"
     new = data["call_id"]
+    if choice:
+        head = f"Got {choice}. Callback {new} is ready. Reply CALL to approve."
+        return head if data.get("card_posted") else head + "\n" + data["card"]
     head = (f"Retry prepared as {new} (new approval needed, nothing is dialed yet). "
             f"Approve with /phone approve {new}.")
     return head if data.get("card_posted") else head + "\n" + data["card"]
