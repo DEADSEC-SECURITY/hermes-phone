@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 from . import brief as briefmod
 from . import consent, results, safety, states
+from . import mode as modemod
 from . import secrets as secretsmod
 from .store import Store
 
@@ -82,7 +83,6 @@ class PhoneService:
         if self._dialer is not None and not self._dialer_auto:
             return self._dialer  # injected (tests)
         from . import dialer as dialermod
-        from . import mode as modemod
 
         # Re-resolved on every access: secrets are profile-scoped, so the answer can differ per
         # turn. Dialers read secrets at use time; only the matching kind is reused (web links).
@@ -99,7 +99,7 @@ class PhoneService:
             elif kind == modemod.ELEVENLABS:
                 from .elevenlabs import ElevenLabsDialer
 
-                self._dialer = ElevenLabsDialer(self.environ)
+                self._dialer = ElevenLabsDialer(self.environ, store=self.store)
             else:
                 self._dialer = dialermod.TwilioDialer(self.environ)
             self._dialer_kind = kind
@@ -109,8 +109,6 @@ class PhoneService:
     @property
     def mode(self) -> str:
         """``twilio`` or ``web``: how calls are placed with the current environment."""
-        from . import mode as modemod
-
         return modemod.resolve(self.environ).name
 
     @dialer.setter
@@ -300,7 +298,7 @@ def _phone_prepare(args: Any, kwargs: Mapping[str, Any], retry_of: str = "",
     max_duration = briefmod.clamp_duration(args.get("max_duration_s", default_max), default_max)
 
     allow = safety.check_allowlist(e164, svc.environ)
-    if not allow.ok:
+    if not allow.ok and not (modemod.per_call_destinations(svc.environ) and _session_id(kwargs)):
         return _error(allow.reason, blocked=True)
     quiet = safety.check_quiet_hours(e164, svc.now(), override or not svc.quiet_hours_on())
     if not quiet.ok:
@@ -401,7 +399,11 @@ def _phone_call(args: Any, kwargs: Mapping[str, Any]) -> str:
     if e164 is None or e164 != number:
         return _error(reason or "Number failed validation.", blocked=True)
     allow = safety.check_allowlist(number, svc.environ)
-    if not allow.ok:
+    approval = store.get_approval(cid) or {}
+    granted = (modemod.per_call_destinations(svc.environ)
+               and approval.get("approved_number") == number
+               and approval.get("session_id") == call.get("origin_session_id"))
+    if not allow.ok and not granted:
         return _error(allow.reason, blocked=True)
     override = bool(call["brief"].get("quiet_hours_override"))
     quiet = safety.check_quiet_hours(number, svc.now(), override or not svc.quiet_hours_on())

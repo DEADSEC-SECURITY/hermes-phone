@@ -25,6 +25,7 @@ approved facts.
 | `ELEVENLABS_POST_CALL_SECRET` | Signing secret for the ElevenLabs post-call webhook |
 | `HERMES_PHONE_SMS_OWNER_NUMBER` | The owner's E.164 mobile number, also allowlisted in the Hermes Twilio SMS channel |
 | `HERMES_PHONE_TEST_ALLOWLIST` | The E.164 numbers authorized for calls |
+| `HERMES_PHONE_APPROVE_DESTINATIONS` | Optional operator setting. Set to `1` to let a user approve one call to the exact number shown on a card in that chat. The fixed allowlist remains available. |
 | `PUBLIC_BASE_URL` | HTTPS origin reaching the bridge |
 
 Hermes and the bridge must use the same plugin database and provider
@@ -33,6 +34,10 @@ settings. Run `hermes phone serve` and `hermes phone doctor`. Publish
 `Authorization` on the two tool routes and the raw body and
 `ElevenLabs-Signature` header on the post-call route. Allow at least 40
 seconds for the approval request at the reverse proxy.
+
+An exact-number approval expires with its call and allows a single provider
+submission. It applies only to ElevenLabs calls. Number validation, the
+emergency and premium-number blocklist, and dialing limits still apply.
 
 Keep inbound SMS on the existing Hermes Twilio webhook. The bridge sends
 one question for each distinct offer. Replies are consumed from the

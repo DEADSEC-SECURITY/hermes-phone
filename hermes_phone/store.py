@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_NAME = "hermes-phone"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DB_ENV = "HERMES_PHONE_DB"
 
 _SCHEMA_V1 = """
@@ -142,8 +142,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_conversation ON calls(conversation_i
 ALTER TABLE questions ADD COLUMN deadline_at REAL;
 """
 
+_SCHEMA_V8 = """
+ALTER TABLE approvals ADD COLUMN approved_number TEXT;
+ALTER TABLE approvals ADD COLUMN destination_claimed_at REAL;
+"""
+
 _MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4,
-                               5: _SCHEMA_V5, 6: _SCHEMA_V6, 7: _SCHEMA_V7}
+                               5: _SCHEMA_V5, 6: _SCHEMA_V6, 7: _SCHEMA_V7, 8: _SCHEMA_V8}
 
 # Columns callers may update through update_call.
 _CALL_COLUMNS = {
@@ -205,12 +210,20 @@ class Store:
     # -- schema ---------------------------------------------------------
     def _migrate(self) -> None:
         with self._lock:
-            current = self.conn.execute("PRAGMA user_version").fetchone()[0]
-            for version in sorted(_MIGRATIONS):
-                if version > current:
-                    self.conn.executescript(_MIGRATIONS[version])
-                    self.conn.execute(f"PRAGMA user_version={int(version)}")
+            # The gateway and bridge can both open the same database during startup.
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = self.conn.execute("PRAGMA user_version").fetchone()[0]
+                for version in sorted(_MIGRATIONS):
+                    if version > current:
+                        for statement in _MIGRATIONS[version].split(";"):
+                            if statement.strip():
+                                self.conn.execute(statement)
+                        self.conn.execute(f"PRAGMA user_version={int(version)}")
                     self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
 
     def schema_version(self) -> int:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
@@ -401,12 +414,16 @@ class Store:
         return row["t"] if row and row["t"] is not None else None
 
     # -- approvals ------------------------------------------------------
-    def record_approval(self, call_id: str, *, user_id: str, session_id: str, ttl_s: float) -> None:
+    def record_approval(self, call_id: str, *, user_id: str, session_id: str, ttl_s: float,
+                        approved_number: str = "") -> None:
         now = self.clock()
         self._exec(
-            "INSERT OR REPLACE INTO approvals(call_id,user_id,session_id,approved_at,expires_at,"
-            "used_at) VALUES(?,?,?,?,?,NULL)",
-            (call_id, user_id, session_id, now, now + ttl_s),
+            "INSERT INTO approvals(call_id,user_id,session_id,approved_at,expires_at,"
+            "approved_number) VALUES(?,?,?,?,?,?) ON CONFLICT(call_id) DO UPDATE SET "
+            "user_id=excluded.user_id, session_id=excluded.session_id, "
+            "approved_at=excluded.approved_at, expires_at=excluded.expires_at, "
+            "approved_number=excluded.approved_number WHERE approvals.used_at IS NULL",
+            (call_id, user_id, session_id, now, now + ttl_s, approved_number or None),
         )
 
     def get_approval(self, call_id: str) -> dict | None:
@@ -420,6 +437,18 @@ class Store:
             (now, call_id, now),
         )
         return cur.rowcount == 1
+
+    def claim_approved_destination(self, call_id: str, number: str) -> bool:
+        """Claim one provider submission for the exact destination on an approved card."""
+        now = self.clock()
+        return self._exec(
+            "UPDATE approvals SET destination_claimed_at=? "
+            "WHERE call_id=? AND approved_number=? AND used_at IS NOT NULL "
+            "AND expires_at>? AND destination_claimed_at IS NULL "
+            "AND EXISTS (SELECT 1 FROM calls WHERE id=? AND number=? AND state='dialing' "
+            "AND origin_session_id=approvals.session_id)",
+            (now, call_id, number, now, call_id, number),
+        ).rowcount == 1
 
     # -- consents -------------------------------------------------------
     def grant_consent(self, call_id: str, field: str, user_id: str = "") -> None:

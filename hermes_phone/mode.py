@@ -16,6 +16,7 @@ TWILIO_ENV = ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER", "
 WEB_ENV = ("OPENAI_API_KEY", "PUBLIC_BASE_URL")
 ELEVENLABS_KEY_ENV = "HERMES_PHONE_ELEVENLABS_API_KEY"
 SMS_OWNER_ENV = "HERMES_PHONE_SMS_OWNER_NUMBER"
+APPROVE_DESTINATIONS_ENV = "HERMES_PHONE_APPROVE_DESTINATIONS"
 ELEVENLABS_ENV = (*TWILIO_ENV, ELEVENLABS_KEY_ENV, "ELEVENLABS_AGENT_ID",
                   "ELEVENLABS_PHONE_NUMBER_ID", "ELEVENLABS_TOOL_TOKEN",
                   "ELEVENLABS_POST_CALL_SECRET", SMS_OWNER_ENV)
@@ -30,6 +31,12 @@ class Mode:
 
 def _unset(environ: Mapping[str, str], names: tuple[str, ...]) -> list[str]:
     return [k for k in names if not (environ.get(k) or "").strip()]
+
+
+def per_call_destinations(environ: Mapping[str, str]) -> bool:
+    """Allow an ElevenLabs call card to request approval of its exact destination."""
+    return (environ.get(MODE_ENV, "").strip().lower() == ELEVENLABS
+            and environ.get(APPROVE_DESTINATIONS_ENV) == "1")
 
 
 def resolve(environ: Mapping[str, str]) -> Mode:

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 
 import httpx
 
 from . import brief, mode, safety
 from .dialer import TwilioDialer
+from .store import Store
 from .tools import DialResult
 
 API_URL = "https://api.elevenlabs.io/v1/convai/twilio/outbound-call"
@@ -18,17 +20,24 @@ CALL_SID = re.compile(r"CA[0-9a-fA-F]{32}")
 class ElevenLabsDialer(TwilioDialer):
     health_path = "/elevenlabs/health"
 
+    def __init__(self, environ: Mapping[str, str], *, store: Store | None = None, **kwargs):
+        super().__init__(environ, **kwargs)
+        self.store = store
+
     def place_call(self, call: dict, payload: dict) -> DialResult:
         number = call["number"]
         e164, reason = safety.validate_number(number)
         if e164 != number:
             return DialResult(ok=False, error=reason or "number failed validation")
         allowed = safety.check_allowlist(number, self.environ)
-        if not allowed.ok:
-            return DialResult(ok=False, error=allowed.reason)
         missing = mode.resolve(self.environ).missing
         if missing:
             return DialResult(ok=False, error="missing settings: " + ", ".join(missing))
+        if not allowed.ok and not (
+            mode.per_call_destinations(self.environ) and self.store is not None
+            and self.store.claim_approved_destination(call.get("id", ""), number)
+        ):
+            return DialResult(ok=False, error=allowed.reason)
         request = {
             "agent_id": self.environ["ELEVENLABS_AGENT_ID"],
             "agent_phone_number_id": self.environ["ELEVENLABS_PHONE_NUMBER_ID"],

@@ -61,7 +61,7 @@ def _cmd_approve(rest: list[str], kwargs: dict) -> str:
         return _dial_now(call_id, call, kwargs, silent=True)
     if call["state"] != states.AWAITING_APPROVAL:
         return f"Call {call_id} is {call['state']}; only a call awaiting approval can be approved."
-    refused = recheck_dialable(call)
+    refused = recheck_dialable(call, kwargs)
     if refused:
         return refused
 
@@ -85,7 +85,7 @@ def _cmd_approve(rest: list[str], kwargs: dict) -> str:
     return _dial_now(call_id, call, kwargs, silent=True)
 
 
-def recheck_dialable(call: dict) -> str:
+def recheck_dialable(call: dict, kwargs: dict) -> str:
     """Hard safety re-check at approval time so the user never approves an undialable call.
 
     Returns a refusal message, or "" when the number may be approved."""
@@ -94,7 +94,9 @@ def recheck_dialable(call: dict) -> str:
     if e164 is None or e164 != call["number"]:
         return f"Cannot approve: {reason}"
     allow = safety.check_allowlist(call["number"], svc.environ)
-    if not allow.ok:
+    _, session = _approver(kwargs)
+    if not allow.ok and not (modemod.per_call_destinations(svc.environ)
+                             and session and session == call.get("origin_session_id")):
         return f"Cannot approve: {allow.reason}"
     return ""
 
@@ -108,7 +110,7 @@ def approve_by_reply(call_id: str, kwargs: dict, *, ack: str = APPROVED_ACK) -> 
     call = states.expire_if_stale(store, call_id)
     if call is None or call["state"] != states.AWAITING_APPROVAL:
         return f"Call {call_id} is no longer waiting for approval."
-    refused = recheck_dialable(call)
+    refused = recheck_dialable(call, kwargs)
     if refused:
         return refused
     record_user_approval(call_id, kwargs)
@@ -121,9 +123,16 @@ def cancel_by_reply(call_id: str) -> str:
 
 def record_user_approval(call_id: str, kwargs: dict) -> None:
     """Record the user's approval for exactly this call id (no dialing)."""
-    store = tools.get_service().store
+    svc = tools.get_service()
+    store = svc.store
     user, session = _approver(kwargs)
-    store.record_approval(call_id, user_id=user, session_id=session, ttl_s=states.APPROVAL_TTL_S)
+    call = store.get_call(call_id)
+    number = ""
+    if (modemod.per_call_destinations(svc.environ) and call and session
+            and session == call.get("origin_session_id")):
+        number = call["number"]
+    store.record_approval(call_id, user_id=user, session_id=session, ttl_s=states.APPROVAL_TTL_S,
+                          approved_number=number)
     states.transition(store, call_id, states.APPROVED, approved_at=store.clock(),
                       user_id=user, session_id=session)
 

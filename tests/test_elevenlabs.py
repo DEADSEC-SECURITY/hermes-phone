@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from conftest import TEST_NUMBER
+from conftest import OTHER_NUMBER, TEST_NUMBER
 
-from hermes_phone import hooks, mode, relay, reply, states, tools
+from hermes_phone import commands, hooks, mode, relay, reply, states, tools
 from hermes_phone.bridge.app import create_app
 from hermes_phone.bridge.settings import BridgeSettings
 from hermes_phone.elevenlabs import ElevenLabsDialer
@@ -161,6 +161,47 @@ def test_dial_is_explicit_and_uses_the_hosted_agent(monkeypatch):
         "hermes_goal"] == "a table for two"
     assert delivered[0]["conversation_initiation_client_data"]["conversation_config_override"][
         "conversation"]["max_duration_seconds"] == 120
+
+
+def test_non_allowlisted_destination_requires_exact_one_use_card(monkeypatch, store, ctx):
+    sent = []
+
+    def post(_url, **kwargs):
+        sent.append(kwargs["json"]["to_number"])
+        return SimpleNamespace(is_error=False, json=lambda: {
+            "success": True, "callSid": SID, "conversation_id": CONVERSATION,
+        })
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(relay, "start_watcher", lambda *_: None)
+    args = {"callee_name": "Saved contact", "number": OTHER_NUMBER, "goal": "Relay a message."}
+    original_chat = {"session_id": "owner-chat", "user_id": "owner"}
+    tools.configure(store=store, ctx=ctx, environ=ENV)
+    assert "allowlist" in json.loads(tools.phone_prepare(args, **original_chat))["error"]
+    env = dict(ENV, **{mode.APPROVE_DESTINATIONS_ENV: "1"})
+    dialer = ElevenLabsDialer(env, store=store, http_get=lambda *_: 200)
+    tools.configure(store=store, ctx=ctx, environ=env, dialer=dialer)
+    assert "emergency number" in json.loads(tools.phone_prepare(
+        dict(args, number="911"), **original_chat,
+    ))["error"]
+    prepared = json.loads(tools.phone_prepare(args, **original_chat))
+    cid = prepared["call_id"]
+    assert OTHER_NUMBER in prepared["card"]
+    assert "Not approved" in json.loads(tools.phone_call({"call_id": cid}))["error"]
+    assert "Cannot approve" in commands.phone_command(
+        f"approve {cid} confirm", session_id="another-chat", user_id="someone-else",
+    )
+    assert not dialer.place_call(store.get_call(cid), {}).ok
+    assert "Reply CALL" in reply.try_handle(tools.get_service(), "yes", "owner-chat", "owner")
+    assert sent == []
+    assert "Dialing" in reply.try_handle(tools.get_service(), "call", "owner-chat", "owner")
+    assert sent == [OTHER_NUMBER]
+    approval = store.get_approval(cid)
+    assert approval["approved_number"] == OTHER_NUMBER
+    assert approval["destination_claimed_at"] is not None
+    assert not dialer.place_call(store.get_call(cid), {}).ok
+    assert not dialer.place_call({"id": cid, "number": "+14155550149"}, {}).ok
+    assert sent == [OTHER_NUMBER]
 
 
 def recorded_recap(store, call_id):

@@ -11,10 +11,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import commands, mode, relay, states
+from . import commands, mode, relay, safety, states
 
 MAX_PLAIN_LEN = 300  # longer messages are conversation, not an answer
-APPROVE_WORDS = frozenset({"call", "yes", "go", "approve", "да", "звони", "позвони"})
+EXPLICIT_CALL_WORDS = frozenset({"call", "звони", "позвони"})
+APPROVE_WORDS = EXPLICIT_CALL_WORDS | {"yes", "go", "approve", "да"}
 CANCEL_WORDS = frozenset({"cancel", "no", "нет", "отмена", "отменить"})
 YES_WORDS = frozenset({"yes", "ok", "okay", "yep", "sure", "да", "ок", "ага"})
 DECLINE_WORDS = frozenset({"no", "nope", "decline", "don't share", "dont share", "do not share",
@@ -158,5 +159,8 @@ def _approval(svc: Any, session_id: str, word: str, sender: str, platform: str) 
     kwargs = {"user_id": sender or platform or "local", "session_id": session_id,
               "platform": platform}
     if word in APPROVE_WORDS:
+        if (word not in EXPLICIT_CALL_WORDS and mode.per_call_destinations(svc.environ)
+                and not safety.check_allowlist(call["number"], svc.environ).ok):
+            return f"Reply CALL to approve dialing {call['number']} for call {call['id']}."
         return commands.approve_by_reply(call["id"], kwargs)
     return commands.cancel_by_reply(call["id"])
