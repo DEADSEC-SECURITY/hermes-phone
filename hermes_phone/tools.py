@@ -31,6 +31,7 @@ class DialResult:
     provider_sid: str = ""
     error: str = ""
     answer_url: str = ""  # web phone mode only: the link the user opens to answer
+    conversation_id: str = ""  # ElevenLabs conversation paired with the Twilio SID
 
 
 class Dialer(Protocol):
@@ -88,15 +89,17 @@ class PhoneService:
         chosen = modemod.resolve(self.environ)
         if chosen.missing:
             kind = "null"
-        elif chosen.name == modemod.WEB:
-            kind = "web"
         else:
-            kind = "twilio"
+            kind = chosen.name
         if self._dialer is None or self._dialer_kind != kind or kind == "null":
             if kind == "null":
                 self._dialer = NullDialer(configured=False, missing=chosen.missing)
-            elif kind == "web":
+            elif kind == modemod.WEB:
                 self._dialer = dialermod.WebPhoneDialer(self.environ, store=self.store)
+            elif kind == modemod.ELEVENLABS:
+                from .elevenlabs import ElevenLabsDialer
+
+                self._dialer = ElevenLabsDialer(self.environ)
             else:
                 self._dialer = dialermod.TwilioDialer(self.environ)
             self._dialer_kind = kind
@@ -431,8 +434,9 @@ def _phone_call(args: Any, kwargs: Mapping[str, Any]) -> str:
                           outcome="failed")
         return _error(f"Dialing failed: {result.error or 'unknown'}", call_id=cid,
                       state=states.FAILED)
-    if result.provider_sid:
-        store.update_call(cid, provider_sid=result.provider_sid)
+    if result.provider_sid or result.conversation_id:
+        store.update_call(cid, provider_sid=result.provider_sid,
+                          conversation_id=result.conversation_id)
     from . import relay
 
     if result.answer_url:  # web phone mode: the watcher posts the link to this conversation

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import commands, relay, states
+from . import commands, mode, relay, states
 
 MAX_PLAIN_LEN = 300  # longer messages are conversation, not an answer
 APPROVE_WORDS = frozenset({"call", "yes", "go", "approve", "да", "звони", "позвони"})
@@ -34,11 +34,50 @@ def try_handle(svc: Any, message: Any, session_id: str, sender: str = "",
     text = message.strip()
     if not text or text.startswith("/") or len(text) > MAX_PLAIN_LEN:
         return None
+    if mode.resolve(svc.environ).name == mode.ELEVENLABS and platform.lower() in (
+        "sms", "platform.sms"
+    ):
+        response = _sms_answer(svc, text, sender)
+        if response is not None:
+            return response
     store = svc.store
-    questions = store.open_questions_for_session(session_id)
+    questions = [q for q in store.open_questions_for_session(session_id)
+                 if q.get("deadline_at") is None]
     if questions:
         return _answer(svc, questions, text, sender or platform)
     return _approval(svc, session_id, normalize(text), sender, platform)
+
+
+SMS_YES = YES_WORDS | {"yes please", "that's fine", "that works", "that's okay"}
+SMS_QUESTION_WINDOW = 24 * 60 * 60
+
+
+def _sms_answer(svc: Any, text: str, sender: str) -> str | None:
+    owner = svc.environ.get("HERMES_PHONE_SMS_OWNER_NUMBER")
+    if not owner or sender != owner:
+        return None
+    match = re.fullmatch(r"(?i)phone\s+(q[0-9a-f]{10})\s+(.+)", text)
+    word = normalize(match[2] if match else text)
+    if not match and word not in SMS_YES and word not in DECLINE_WORDS:
+        return None
+    qs = svc.store.recent_sms_questions(svc.store.clock() - SMS_QUESTION_WINDOW)
+    if match:
+        qs = [q for q in qs if q["id"] == match[1].lower()]
+        if not qs:
+            return "That phone offer is closed or unknown."
+    if not qs:
+        return None
+    if len(qs) > 1:
+        ids = ", ".join(q["id"] for q in qs)
+        return f"Which offer? Reply PHONE <offer ID> YES or NO. Offer IDs: {ids}."
+    q = qs[0]
+    if word in DECLINE_WORDS:
+        if q["status"] == "open" and svc.store.clock() < q["deadline_at"]:
+            if svc.store.resolve_question(q["id"], "declined") == "declined":
+                return "Offer declined."
+        return "The call moved on after the reply window closed."
+    answer = q["card_suggestion"] if word in SMS_YES else match[2].strip()
+    return relay.answer_question(svc, q["id"], answer, sender, authenticated_sms=True)
 
 
 # ---- questions --------------------------------------------------------------------------------

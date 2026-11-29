@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_NAME = "hermes-phone"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DB_ENV = "HERMES_PHONE_DB"
 
 _SCHEMA_V1 = """
@@ -135,14 +135,21 @@ ALTER TABLE questions ADD COLUMN card_suggestion TEXT;
 CREATE INDEX IF NOT EXISTS idx_calls_origin ON calls(origin_session_id, state);
 """
 
+_SCHEMA_V7 = """
+ALTER TABLE calls ADD COLUMN conversation_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_conversation ON calls(conversation_id)
+  WHERE conversation_id IS NOT NULL AND conversation_id != '';
+ALTER TABLE questions ADD COLUMN deadline_at REAL;
+"""
+
 _MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4,
-                               5: _SCHEMA_V5, 6: _SCHEMA_V6}
+                               5: _SCHEMA_V5, 6: _SCHEMA_V6, 7: _SCHEMA_V7}
 
 # Columns callers may update through update_call.
 _CALL_COLUMNS = {
     "state", "approved_at", "dialed_at", "ended_at", "provider_sid", "outcome", "reason",
     "result_json", "result_delivered", "user_id", "session_id", "duration_s",
-    "hangup_requested_at", "result_posted_at",
+    "hangup_requested_at", "result_posted_at", "conversation_id",
 }
 
 
@@ -247,6 +254,10 @@ class Store:
             row["brief"] = json.loads(row.pop("brief_json") or "{}")
             row["result"] = json.loads(row["result_json"]) if row.get("result_json") else None
         return row
+
+    def call_for_conversation(self, conversation_id: str) -> dict | None:
+        row = self._one("SELECT id FROM calls WHERE conversation_id=?", (conversation_id,))
+        return self.get_call(row["id"]) if row else None
 
     def update_call(self, call_id: str, **fields: Any) -> None:
         bad = set(fields) - _CALL_COLUMNS
@@ -427,6 +438,27 @@ class Store:
                    "consent_field) VALUES(?,?,?,?,?,?,?,?)",
                    (qid, call_id, question, field, suggested, self.clock(), kind, consent_field))
 
+    def add_timed_question(self, qid: str, call_id: str, question: str,
+                           suggested: str, timeout: float) -> bool:
+        now = self.clock()
+        cursor = self._exec(
+            "INSERT OR IGNORE INTO questions(id,call_id,question,suggested,created_at,deadline_at) "
+            "SELECT ?,?,?,?,?,? WHERE NOT EXISTS "
+            "(SELECT 1 FROM questions WHERE call_id=? AND status='open')",
+            (qid, call_id, question, suggested, now, now + timeout, call_id),
+        )
+        return cursor.rowcount == 1
+
+    def recent_sms_questions(self, since: float) -> list[dict]:
+        return self._all(
+            "SELECT q.* FROM questions q JOIN calls c ON c.id=q.call_id "
+            "WHERE c.conversation_id IS NOT NULL AND c.conversation_id != '' "
+            "AND q.deadline_at IS NOT NULL AND q.card_posted=1 "
+            "AND ((q.status='open' AND c.state='on_hold_for_user') "
+            "OR (q.status='timeout' AND q.deadline_at>=?)) ORDER BY q.created_at",
+            (since,),
+        )
+
     def get_question(self, qid: str) -> dict | None:
         return self._one("SELECT * FROM questions WHERE id=?", (qid,))
 
@@ -442,10 +474,19 @@ class Store:
         arrives after the timeout is stored and marked ``late``. Returns the final status, or
         None when the question is unknown or already closed (compare-and-set, one winner)."""
         now = self.clock()
-        cur = self._exec("UPDATE questions SET status=?, answer=?, answered_at=? "
-                         "WHERE id=? AND status='open'", (status, answer, now, qid))
-        if cur.rowcount == 1:
-            return status
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "UPDATE questions SET status=CASE WHEN ?='answered' AND deadline_at<=? "
+                "THEN 'late' ELSE ? END, answer=?, answered_at=?, "
+                "late=CASE WHEN ?='answered' AND deadline_at<=? THEN 1 ELSE late END "
+                "WHERE id=? AND status='open' AND (?!='declined' OR deadline_at IS NULL "
+                "OR deadline_at>?) AND (? NOT IN ('answered','declined') OR deadline_at IS NULL "
+                "OR EXISTS (SELECT 1 FROM calls WHERE id=questions.call_id AND "
+                "state='on_hold_for_user')) RETURNING status",
+                (status, now, status, answer, now, status, now, qid, status, now, status),
+            ).fetchone()
+        if row:
+            return row["status"]
         if status == "answered":
             cur = self._exec("UPDATE questions SET status='late', answer=?, answered_at=?, "
                              "late=1 WHERE id=? AND status='timeout'", (answer, now, qid))
@@ -494,6 +535,18 @@ class Store:
     def add_transcript_line(self, call_id: str, role: str, text: str) -> None:
         self._exec("INSERT INTO transcripts(call_id,ts,role,text) VALUES(?,?,?,?)",
                    (call_id, self.clock(), role, text))
+
+    def import_transcript(self, call_id: str, lines: list[tuple[str, str]]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if self.conn.execute(
+                "SELECT 1 FROM transcripts WHERE call_id=? LIMIT 1", (call_id,),
+            ).fetchone():
+                return
+            self.conn.executemany(
+                "INSERT INTO transcripts(call_id,ts,role,text) VALUES(?,?,?,?)",
+                [(call_id, self.clock(), role, text) for role, text in lines],
+            )
 
     def transcript(self, call_id: str) -> list[dict]:
         return self._all("SELECT ts,role,text FROM transcripts WHERE call_id=? ORDER BY id",
