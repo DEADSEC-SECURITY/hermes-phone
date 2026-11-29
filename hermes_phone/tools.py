@@ -514,27 +514,28 @@ SCHEMAS: dict[str, dict] = {
     "phone_prepare": {
         "name": "phone_prepare",
         "description": ("Prepare an outbound phone call and show the user an approval card. "
-                        "Never places a call. Use before phone_call."),
+                        "Never places a call. Follow the phone-calls skill. Use connected "
+                        "contacts to resolve people and verify requested calendar availability "
+                        "before preparing the brief."),
         "parameters": {"type": "object", "properties": {
             "callee_name": {"type": "string",
                             "description": "Who is called, including any person the user "
                                            "named, e.g. \"Dr. Smith's dental office\""},
             "number": {"type": "string", "description": "E.164, e.g. +14155550123"},
             "number_source": {"type": "string",
-                              "description": "'user' or the URL where the number was found"},
+                              "description": "'user', 'saved contact', or the source URL"},
             "goal": {"type": "string",
-                     "description": "One full sentence: what to do, with whom, when."},
+                     "description": "Short spoken opening request. For message relay, "
+                                    "first check that the intended recipient is on the line."},
             "facts_to_share": {"type": "object",
-                               "description": "Include EVERY non-sensitive detail from the "
-                                              "user's request that the callee may need: "
-                                              "person_to_see (the doctor, stylist or contact "
-                                              "the user named), service, date, time window, "
-                                              "party size, booking name. The voice agent "
-                                              "knows nothing else. e.g. {\"person_to_see\":"
-                                              "\"Dr. Smith\",\"service\":\"teeth "
-                                              "whitening\",\"day\":\"tomorrow\","
-                                              "\"time_window\":\"11:00-14:00\","
-                                              "\"name\":\"Winch\"}"},
+                               "description": "Include relevant approved details such as "
+                                              "person_to_see, service, date, time window, "
+                                              "party size and booking name. For scheduling, "
+                                              "use preferred_time and authorized_alternatives "
+                                              "with explicit dates and time zones. Share free "
+                                              "times only and keep calendar event details "
+                                              "private. For message relay, include the exact "
+                                              "message_to_relay and any response to collect."},
             "sensitive_fields": {"type": "array", "items": {"type": "string", "enum": list(
                 consent.SENSITIVE_FIELDS)}, "description": "Fields that need per-call consent"},
             "language": {"type": "string", "default": "en"},

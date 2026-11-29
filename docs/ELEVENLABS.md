@@ -6,6 +6,13 @@ turn taking. Hermes Phone handles owner decisions and posts the result to
 the conversation that started the call. The call brief is filtered through
 the same per-call consent checks used by Twilio mode.
 
+When the owner asks for a calendar-aware booking, the Hermes agent looks up
+availability before preparing the brief. It provides the preferred time and
+`authorized_alternatives` using explicit dates and time zones. The hosted voice
+agent receives only the brief. When asked to relay a message, Hermes can resolve
+the recipient through connected contacts and include `message_to_relay` in the
+approved facts.
+
 ## Runtime settings
 
 | Setting | Value |
@@ -71,9 +78,14 @@ reply `CALLBACK <call ID> <option>`.
 In the prompt, give the hosted agent these instructions.
 
 - Use the approved goal, facts, and any explicit alternatives within the
-  brief. When the other party offers a change outside it, say “Could you
+  brief. Start with the preferred time and accept an authorized alternative
+  if it fits the other party, then confirm the date and time. When the
+  other party offers a change outside the brief, say “Could you
   give me a moment to check?” before calling `ask_owner` with the exact
   offer and one question. Use pre-tool speech and run the tool synchronously.
+- For `message_to_relay`, verify that the intended person is on the line,
+  deliver the approved message, collect any requested reply, and report
+  whether the message reached them. Leave it on voicemail only if authorized.
 - On `approved`, relay the returned answer and verify the outcome with the
   other party. On `declined`, decline the proposed change. On `callback`,
   `busy`, or a tool error, get alternatives, say you will call back, report
